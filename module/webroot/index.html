@@ -85,7 +85,7 @@ a{color:var(--accent)}
 <body>
 <header>
   <span class="dot" id="dot"></span>
-  <h1>stunroute <span style="font-size:11px;color:var(--dim);font-weight:400" id="ver">v0.2.1</span></h1>
+  <h1>stunroute <span style="font-size:11px;color:var(--dim);font-weight:400" id="ver"></span></h1>
   <div class="meta" id="hmeta">加载中…</div>
 </header>
 
@@ -198,6 +198,7 @@ a{color:var(--accent)}
 <script>
 let state = {globals:{}, services:[]};
 let editing = -1;
+let editingName = '';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -244,6 +245,39 @@ function callKsu(cmd){
   throw new Error('没有可用的 ksu.exec');
 }
 
+// ---- 编辑中的表单字段保护 ----
+// 定时刷新（loadState）必须跳过用户正在编辑或改过还没保存的字段，
+// 否则输入框里的内容会被服务器状态覆盖掉。
+const GLOBAL_FIELDS = ['g_dns', 'g_interval', 'g_alias', 'g_webport', 'g_langroups'];
+const dirtyFields = new Set();
+
+function bindGlobalDirty(){
+  GLOBAL_FIELDS.forEach(id => {
+    const el = $(id);
+    if(!el) return;
+    const mark = () => dirtyFields.add(id);
+    el.addEventListener('input', mark);
+    el.addEventListener('change', mark);
+  });
+}
+
+function fillGlobals(g){
+  const put = (id, v) => {
+    const el = $(id);
+    if(!el) return;
+    if(dirtyFields.has(id)) return;          // 用户改过、未保存
+    if(el === document.activeElement) return; // 正在输入
+    el.value = v;
+  };
+  put('g_dns', g.dns_server || '');
+  put('g_interval', g.interval || 60);
+  put('g_alias', String(g.dns_alias ? 1 : 0));
+  put('g_webport', g.web_port || 8767);
+  const lg = (g.lan_groups || []).map(x =>
+    (x.suffixes || []).join(',') + '|' + (x.server || '') + '|' + (x.exceptions || []).join(','));
+  put('g_langroups', lg.join('\n'));
+}
+
 async function loadState(){
   try{
     state = await api('/api/state');
@@ -251,14 +285,8 @@ async function loadState(){
     showError(e);
     throw e;
   }
-  const g = state.globals || {};
-  $('g_dns').value = g.dns_server || '';
-  $('g_interval').value = g.interval || 60;
-  $('g_alias').value = String(g.dns_alias ? 1 : 0);
-  $('g_webport').value = g.web_port || 8767;
-  const lg = (g.lan_groups || []).map(x =>
-    (x.suffixes || []).join(',') + '|' + (x.server || '') + '|' + (x.exceptions || []).join(','));
-  $('g_langroups').value = lg.join('\n');
+  fillGlobals(state.globals || {});
+  if(state.version) $('ver').textContent = 'v' + state.version;
   renderServices();
   $('dot').className = 'dot' + (state.running ? ' on' : '');
   $('hmeta').textContent = (state.running ? '运行中' : '未运行') + ' · ' + (state.services || []).length + ' 个服务';
@@ -316,7 +344,12 @@ async function saveGlobal(){
     web_port: parseInt($('g_webport').value) || 8767,
     lan_groups: parseLanGroups($('g_langroups').value)
   };
-  await pushConfig('全局设置已保存');
+  try{
+    await api('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(state)});
+    dirtyFields.clear();
+    toast('全局设置已保存');
+    await loadState();
+  }catch(e){ toast('保存失败: ' + e.message); }
 }
 
 async function pushConfig(msg){
@@ -328,6 +361,7 @@ async function pushConfig(msg){
 function openEditor(i){
   const isEdit = Number.isInteger(i) && i >= 0;
   editing = isEdit ? i : -1;
+  editingName = isEdit ? ((state.services[i] || {}).name || '') : '';
   const s = isEdit ? state.services[i]
                   : {proto:'tcp', vip:nextVip(), port:'', domain:'', txt:'', key:'', name:''};
   $('edTitle').textContent = isEdit ? '编辑服务' : '添加服务';
@@ -402,10 +436,15 @@ async function submitEditor(){
   };
   if(!s.name || !s.port){ toast('名称、端口必填'); return; }
   if(s.vip && s.vip !== 'auto' && !/^(\d{1,3}\.){3}\d{1,3}$/.test(s.vip)){ toast('拦截地址需为 IPv4，或留空表示跟随 TXT'); return; }
-  if(state.services.some((x,i)=> i !== editing && (x.name === s.name || (s.vip && x.vip === s.vip && x.port === s.port)))) {
+  const selfName = (editing >= 0) ? editingName : null;
+  if(state.services.some(x => x.name !== selfName && (x.name === s.name || (s.vip && x.vip === s.vip && x.port === s.port)))) {
     toast('名称或 回环地址+端口 重复'); return;
   }
-  if(editing >= 0) state.services[editing] = s; else state.services.push(s);
+  if(editing >= 0){
+    let idx = state.services.findIndex(x => x.name === editingName);
+    if(idx < 0 && editing < state.services.length) idx = editing;
+    if(idx >= 0) state.services[idx] = s; else state.services.push(s);
+  } else state.services.push(s);
   closeEditor();
   await pushConfig('已保存，稍候生效');
 }
@@ -553,8 +592,12 @@ async function loadLogs(){
   }catch(e){ $('logBox').textContent = '读取失败: ' + e.message; }
 }
 
+bindGlobalDirty();
 loadState().then(()=>{ loadTxts(); loadLogs(); loadGlobal(); }).catch(()=>{});
-setInterval(async ()=>{ try{ await loadState(); }catch(e){} }, 15000);
+setInterval(async ()=>{
+  if(document.hidden) return;              // 页面在后台不刷新
+  try{ await loadState(); }catch(e){}
+}, 15000);
 setInterval(()=>{ loadGlobal().catch(()=>{}); }, 30000);
 setInterval(()=>{ loadLogs().catch(()=>{}); }, 30000);
 </script>

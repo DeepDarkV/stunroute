@@ -227,6 +227,7 @@ final class Web {
     static String stateJson() {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("running", true);
+        root.put("version", Main.VERSION);
         root.put("globals", Main.globalsMap());
         List<Object> list = new ArrayList<>();
         synchronized (Main.services) {

@@ -19,7 +19,7 @@ import java.util.*;
  */
 public final class Main {
 
-    static final String VERSION = "0.2.1";
+    static final String VERSION = "0.2.2";
     static Path base;
     static Path logFile;
     static Path stateFile;
@@ -65,6 +65,8 @@ public final class Main {
     }
 
     static final List<LanGroup> lanGroups = new ArrayList<>();
+    /** 已被删除/改小的内网 DNS 组的例外域名，下一轮重建时从 NetProxy 里清掉。 */
+    static final java.util.Set<String> lanExceptionCleanup = new java.util.HashSet<>();
 
     static List<String> splitCsv(String v) {
         List<String> out = new ArrayList<>();
@@ -632,7 +634,7 @@ public final class Main {
             interval = Math.max(10, Json.i(gm.get("interval"), interval));
             dnsAlias = Json.b(gm.get("dns_alias"), dnsAlias);
             Object lg = gm.get("lan_groups");
-            if (lg instanceof List && !((List<?>) lg).isEmpty()) {
+            if (lg instanceof List) {
                 List<LanGroup> parsed = new ArrayList<>();
                 for (Object o : (List<?>) lg) {
                     if (!(o instanceof Map)) continue;
@@ -646,8 +648,14 @@ public final class Main {
                     if (exs instanceof List) for (Object x : (List<?>) exs) if (x != null) ng.exceptions.add(String.valueOf(x));
                     if (!ng.suffixes.isEmpty() && !ng.server.isEmpty()) parsed.add(ng);
                 }
-                if (!parsed.isEmpty()) {
+                // 空列表 = 用户明确删光了所有组，应当清空；
+                // 非空但全部解析失败（格式错）时保留原配置，避免误清。
+                if (!parsed.isEmpty() || ((List<?>) lg).isEmpty()) {
                     synchronized (lanGroups) {
+                        java.util.Set<String> removedEx = new java.util.HashSet<>();
+                        for (LanGroup og : lanGroups) removedEx.addAll(og.exceptions);
+                        for (LanGroup n : parsed) removedEx.removeAll(n.exceptions);
+                        synchronized (lanExceptionCleanup) { lanExceptionCleanup.addAll(removedEx); }
                         lanGroups.clear();
                         lanGroups.addAll(parsed);
                     }
@@ -656,7 +664,7 @@ public final class Main {
                 }
             }
             // 兼容旧版导出（只有 lan_dns_suffix/server/exception 三个键）
-            if (!(lg instanceof List) || ((List<?>) lg).isEmpty()) {
+            if (!(lg instanceof List)) {   // 只在完全没有 lan_groups 键时走旧格式兼容
                 String ls = Json.s(gm.get("lan_dns_suffix"));
                 String lv = Json.s(gm.get("lan_dns_server"));
                 String le = Json.s(gm.get("lan_dns_exception"));
@@ -1095,6 +1103,7 @@ public final class Main {
                 Files.write(tmp, patched.getBytes(StandardCharsets.UTF_8));
                 String out = run(ctl + " config apply singbox/dns " + tmp + " --revision " + revision);
                 if (out != null && out.contains("\"ok\":true")) {
+                    synchronized (lanExceptionCleanup) { lanExceptionCleanup.clear(); }
                     StringBuilder sb = new StringBuilder();
                     List<LanGroup> gs;
                     synchronized (lanGroups) { gs = new ArrayList<>(lanGroups); }
@@ -1165,7 +1174,6 @@ public final class Main {
             try {
                 List<LanGroup> groups;
                 synchronized (lanGroups) { groups = new ArrayList<>(lanGroups); }
-                if (groups.isEmpty()) return true;
                 Object parsed = Json.parse(content);
                 if (!(parsed instanceof Map)) return false;
                 Map<String, Object> root = (Map<String, Object>) parsed;
@@ -1174,6 +1182,20 @@ public final class Main {
                 List<Object> servers = (List<Object>) dns.get("servers");
                 List<Object> rules = (List<Object>) dns.get("rules");
                 if (servers == null || rules == null) return false;
+
+                // 组已全部删除：只有 NetProxy 里一条 dns-lan 残留都没有才算就位，
+                // 否则需要重建一次把残留的 server / 规则清掉。
+                if (groups.isEmpty()) {
+                    for (Object o : servers) {
+                        if (o instanceof Map
+                                && String.valueOf(((Map<?, ?>) o).get("tag")).startsWith("dns-lan")) return false;
+                    }
+                    for (Object o : rules) {
+                        if (o instanceof Map
+                                && String.valueOf(((Map<?, ?>) o).get("server")).startsWith("dns-lan")) return false;
+                    }
+                    return true;
+                }
 
                 // 多余的 dns-lan* server（组被删掉后残留）也要触发重建
                 int lanSrvCount = 0;
@@ -1232,7 +1254,27 @@ public final class Main {
                         && String.valueOf(((Map<?, ?>) o).get("tag")).startsWith("dns-lan"));
                 Set<String> tags = new HashSet<>();
                 for (LanGroup g : groups) tags.add(g.tag());
-                rules.removeIf(o -> o instanceof Map && tags.contains(String.valueOf(((Map<?, ?>) o).get("server"))));
+                Set<String> staleEx;
+                synchronized (lanExceptionCleanup) { staleEx = new HashSet<>(lanExceptionCleanup); }
+                rules.removeIf(o -> {
+                    if (!(o instanceof Map)) return false;
+                    Map<?, ?> r = (Map<?, ?>) o;
+                    String srv = String.valueOf(r.get("server"));
+                    // 组的后缀规则或任何 dns-lan* 残留
+                    if (srv.startsWith("dns-lan") || tags.contains(srv)) return true;
+                    // 已删除组的例外规则（走 dns-direct，domain 全部来自被删的例外）
+                    if ("dns-direct".equals(srv) && !staleEx.isEmpty()) {
+                        Object d = r.get("domain");
+                        if (d instanceof List && !((List<?>) d).isEmpty()) {
+                            boolean all = true;
+                            for (Object x : (List<?>) d) {
+                                if (!staleEx.contains(String.valueOf(x))) { all = false; break; }
+                            }
+                            if (all) return true;
+                        }
+                    }
+                    return false;
+                });
 
                 for (int i = groups.size() - 1; i >= 0; i--) {
                     LanGroup g = groups.get(i);
