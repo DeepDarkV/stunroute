@@ -19,7 +19,7 @@ import java.util.*;
  */
 public final class Main {
 
-    static final String VERSION = "0.2.2";
+    static final String VERSION = "0.2.3";
     static Path base;
     static Path logFile;
     static Path stateFile;
@@ -116,6 +116,10 @@ public final class Main {
             lastWebRetry = System.currentTimeMillis();
             Web.restart(webPort, modDir + "/webroot");
         }
+        // 先解析 TXT 更新端点（vip 留空时要先有 IP，别名与 iptables 才有值可用）
+        synchronized (services) {
+            for (Service s : services.values()) refreshEndpoint(s);
+        }
         // 守护 NetProxy 里的内网 DNS 规则（WebUI 重存配置会冲掉它）
         try {
             NetProxyDns.ensureLan(npctl);
@@ -128,9 +132,6 @@ public final class Main {
             } catch (Throwable t) {
                 log("dns 别名同步失败: " + t);
             }
-        }
-        synchronized (services) {
-            for (Service s : services.values()) refreshEndpoint(s);
         }
         Iptables.sync(services);
         saveState();
@@ -470,8 +471,9 @@ public final class Main {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("name", s.name);
         m.put("domain", nz(s.domain));
-        m.put("vip", nz(s.vip));
+        m.put("vip", s.vipAuto ? "" : nz(s.vip));
         m.put("vipAuto", s.vipAuto);
+        m.put("vipResolved", nz(s.vip));
         m.put("port", s.port);
         m.put("target", s.curIp == null ? "" : s.curIp + ":" + s.curPort);
 
@@ -750,7 +752,7 @@ public final class Main {
         for (Service s : svcs) {
             b.append(nz(s.name)).append('|')
                     .append(nz(s.domain)).append('|')
-                    .append(nz(s.vip)).append('|')
+                    .append(s.vipAuto ? "" : nz(s.vip)).append('|')
                     .append(s.port).append('|')
                     .append(nz(s.proto)).append('|')
                     .append(nz(s.txt)).append('|')
@@ -1304,11 +1306,63 @@ public final class Main {
             }
         }
 
+        /**
+         * 重建域名别名规则：同一域名的 predefined 规则先全部删掉再插新的。
+         * 之前是字符串插入，旧 IP 的规则会一直留着，客户端可能仍解析到旧地址。
+         */
+        @SuppressWarnings("unchecked")
+        static String patchAliases(String content, List<Service> aliased) {
+            try {
+                Object parsed = Json.parse(content);
+                if (!(parsed instanceof Map)) return null;
+                Map<String, Object> root = (Map<String, Object>) parsed;
+                Map<String, Object> dns = (Map<String, Object>) root.get("dns");
+                if (dns == null) return null;
+                List<Object> rules = (List<Object>) dns.get("rules");
+                if (rules == null) {
+                    rules = new ArrayList<>();
+                    dns.put("rules", rules);
+                }
+                final Set<String> want = new HashSet<>();
+                for (Service s : aliased) want.add(s.domain);
+
+                rules.removeIf(o -> {
+                    if (!(o instanceof Map)) return false;
+                    Map<?, ?> r = (Map<?, ?>) o;
+                    if (!"predefined".equals(r.get("action"))) return false;
+                    Object d = r.get("domain");
+                    if (!(d instanceof List)) return false;
+                    for (Object x : (List<?>) d) {
+                        if (want.contains(String.valueOf(x))) return true;
+                    }
+                    return false;
+                });
+
+                for (int i = aliased.size() - 1; i >= 0; i--) {
+                    Service s = aliased.get(i);
+                    Map<String, Object> rule = new LinkedHashMap<>();
+                    List<Object> dom = new ArrayList<>();
+                    dom.add(s.domain);
+                    rule.put("domain", dom);
+                    rule.put("action", "predefined");
+                    List<Object> ans = new ArrayList<>();
+                    ans.add(s.domain + ". IN A " + s.vip);
+                    rule.put("answer", ans);
+                    rules.add(0, rule);
+                }
+                return Json.stringify(root);
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
         static void ensure(String ctl, Map<String, Service> svcs) {
             List<Service> aliased = new ArrayList<>();
             synchronized (svcs) {
                 for (Service s : svcs.values()) {
-                    if (s.domain != null && !s.domain.isEmpty() && s.vip != null) aliased.add(s);
+                    // vip 还没有值（TXT 没解析出来）时不能生成别名，否则会写出空地址
+                    if (s.domain != null && !s.domain.isEmpty()
+                            && s.vip != null && !s.vip.isEmpty()) aliased.add(s);
                 }
             }
             if (aliased.isEmpty()) return;
@@ -1331,27 +1385,9 @@ public final class Main {
                 log("解析 dns 分区失败");
                 return;
             }
-            String patched = content;
-            int added = 0;
-            for (Service s : aliased) {
-                if (patched.contains("\"" + s.vip + "\"")) continue;
-                String rule = "{\"domain\":[\"" + s.domain + "\"],\"action\":\"predefined\","
-                        + "\"answer\":[\"" + s.domain + ". IN A " + s.vip + "\"]},";
-                int idx = patched.indexOf("\"rules\":");
-                if (idx < 0) {
-                    log("dns 分区没有 rules，跳过");
-                    break;
-                }
-                int lb = patched.indexOf('[', idx);
-                if (lb < 0) {
-                    log("dns 分区 rules 格式异常");
-                    break;
-                }
-                patched = patched.substring(0, lb + 1) + "\n" + rule + patched.substring(lb + 1);
-                added++;
-            }
-            if (added == 0) {
-                lastApplied = sig.toString();
+            String patched = patchAliases(content, aliased);
+            if (patched == null) {
+                log("dns 分区结构未匹配，跳过别名同步");
                 return;
             }
             try {
@@ -1364,7 +1400,7 @@ public final class Main {
                     return;
                 }
                 lastApplied = sig.toString();
-                log("已注入 DNS 别名: " + added + " 条 (revision=" + revision.substring(0, 8) + ")");
+                log("已同步 DNS 别名: " + aliased.size() + " 条 (revision=" + revision.substring(0, 8) + ")");
             } catch (Throwable t) {
                 log("写入 dns 分区异常: " + t);
             }

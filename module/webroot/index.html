@@ -308,8 +308,11 @@ function renderServices(){
   box.innerHTML = list.map((s, i) => {
     const ready = s.target && s.target !== ':0';
     const badge = ready ? '<span class="badge ok">已就绪</span>' : '<span class="badge bad">未解析</span>';
-    const route = ready ? `<b>${esc(s.vip)}:${esc(s.port)}</b> → <b>${esc(s.target)}</b>`
-                        : `<b>${esc(s.vip)}:${esc(s.port)}</b> → 等待 TXT`;
+    // vip 为空 = 拦截地址跟随 TXT，显示实际生效的地址
+    const vipShow = s.vip || s.vipResolved || '';
+    const vipLabel = vipShow ? esc(vipShow) : '<span style="color:var(--dim)">跟随TXT</span>';
+    const route = ready ? `<b>${vipLabel}:${esc(s.port)}</b> → <b>${esc(s.target)}</b>`
+                        : `<b>${vipLabel}:${esc(s.port)}</b> → 等待 TXT`;
     const dom = s.domain ? esc(s.domain) : '<span style="color:var(--dim)">（仅 IP 映射）</span>';
     return `<div class="svc">
       <div class="svc-top"><span class="svc-name">${esc(s.name)}</span>${badge}

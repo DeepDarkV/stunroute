@@ -235,7 +235,11 @@ final class Web {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("name", s.name);
                 m.put("domain", s.domain);
-                m.put("vip", s.vip);
+                // vip 是配置值：留空表示“跟随 TXT”，必须原样回传，否则 Web 保存一次
+                // 就把实际 IP 固化成固定拦截地址，TXT 变 IP 后规则不再跟随
+                m.put("vip", s.vipAuto ? "" : s.vip);
+                m.put("vipAuto", s.vipAuto);
+                m.put("vipResolved", s.vip);
                 m.put("port", s.port);
                 m.put("proto", s.proto);
                 m.put("txt", s.txt);
