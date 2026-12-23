@@ -98,7 +98,7 @@ a{color:var(--accent)}
         <div><label>轮询间隔（秒）</label><input id="g_interval" type="number" min="10" max="3600" placeholder="60"></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <div><label>DNS 别名注入</label>
+        <div><label>DNS 别名注入（honk hosts）</label>
           <select id="g_alias"><option value="1">开启</option><option value="0">关闭</option></select>
         </div>
         <div><label>管理端口</label><input id="g_webport" type="number" min="1024" max="65535" placeholder="8767"></div>
@@ -107,13 +107,7 @@ a{color:var(--accent)}
         <button onclick="doExport()">导出配置</button>
         <button onclick="openImport()">导入配置</button>
       </div>
-      <div class="row" style="margin-top:10px">
-        <div class="full">
-          <label>内网 DNS 组（每行一组：后缀1,后缀2 | 服务器 | 例外1,例外2）</label>
-          <textarea id="g_langroups" class="mono" rows="3" style="width:100%;background:var(--card2);border:1px solid var(--line);color:var(--fg);border-radius:9px;padding:9px;font-size:12px" placeholder="corp.example.com|192.0.2.53|vpn.example.com"></textarea>
-        </div>
-      </div>
-      <div class="hint">内网 DNS 规则由守护进程自动维护，参数会随配置一起导出/导入。</div>
+      <div class="hint">DNS 别名通过 honk 的 <code>dns.use_host</code> 生效：守护进程维护 <code>honk-hosts.txt</code>，把 <code>use_host</code> 挂进 honk 的 <code>config.dae</code> 并自动重载。</div>
       <div class="hint">导出内容包含全局设置与全部映射，重装模块后可一键恢复。</div>
     </div>
   </section>
@@ -164,17 +158,16 @@ a{color:var(--accent)}
 
 <div class="overlay" id="npOverlay">
   <div class="sheet">
-    <h3 id="npTitle">NetProxy 配置</h3>
+    <h3 id="npTitle">honk 配置</h3>
     <div class="hint" id="npStatus" style="margin-bottom:10px"></div>
-    <label>DNS 规则（JSON，可直接编辑）</label>
-    <textarea id="npRule" class="mono" rows="5" style="width:100%;background:var(--card2);border:1px solid var(--line);color:var(--fg);border-radius:9px;padding:9px;font-size:12px"></textarea>
+    <label>DNS 别名规则（honk hosts）</label>
+    <textarea id="npRule" class="mono" rows="3" readonly style="width:100%;background:var(--card2);border:1px solid var(--line);color:var(--fg);border-radius:9px;padding:9px;font-size:12px"></textarea>
     <label style="margin-top:12px">iptables（本条映射）</label>
     <pre class="log" id="npIptables" style="max-height:120px"></pre>
-    <label style="margin-top:12px">等价命令（只读）</label>
+    <label style="margin-top:12px">说明（只读）</label>
     <pre class="log" id="npScript" style="max-height:170px"></pre>
     <div class="foot">
       <button class="ghost" onclick="closeNp()">关闭</button>
-      <button class="primary" onclick="applyNp()">应用</button>
     </div>
   </div>
 </div>
@@ -248,7 +241,7 @@ function callKsu(cmd){
 // ---- 编辑中的表单字段保护 ----
 // 定时刷新（loadState）必须跳过用户正在编辑或改过还没保存的字段，
 // 否则输入框里的内容会被服务器状态覆盖掉。
-const GLOBAL_FIELDS = ['g_dns', 'g_interval', 'g_alias', 'g_webport', 'g_langroups'];
+const GLOBAL_FIELDS = ['g_dns', 'g_interval', 'g_alias', 'g_webport'];
 const dirtyFields = new Set();
 
 function bindGlobalDirty(){
@@ -273,9 +266,6 @@ function fillGlobals(g){
   put('g_interval', g.interval || 60);
   put('g_alias', String(g.dns_alias ? 1 : 0));
   put('g_webport', g.web_port || 8767);
-  const lg = (g.lan_groups || []).map(x =>
-    (x.suffixes || []).join(',') + '|' + (x.server || '') + '|' + (x.exceptions || []).join(','));
-  put('g_langroups', lg.join('\n'));
 }
 
 async function loadState(){
@@ -323,7 +313,7 @@ function renderServices(){
       <div class="svc-line" style="font-size:12px">TXT ${esc(s.txt || '-')}${s.key ? ' · key=' + esc(s.key) : ''}</div>
       <div class="svc-actions">
         <button class="sm" onclick="queryOne(${i})">查 TXT</button>
-        <button class="sm" onclick="openNp(${i})">NetProxy</button>
+        <button class="sm" onclick="openHonk(${i})">honk</button>
         <button class="sm" onclick="openEditor(${i})">编辑</button>
         <button class="sm danger" onclick="delService(${i})">删除</button>
       </div>
@@ -331,21 +321,12 @@ function renderServices(){
   }).join('');
 }
 
-function parseLanGroups(text){
-  const split = v => (v || '').split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
-  return (text || '').split('\n').map(l => l.trim()).filter(Boolean).map(line => {
-    const p = line.split('|');
-    return { suffixes: split(p[0]), server: (p[1] || '').trim(), exceptions: split(p[2] || '') };
-  }).filter(x => x.suffixes.length && x.server);
-}
-
 async function saveGlobal(){
   state.globals = {
     dns_server: $('g_dns').value.trim(),
     interval: parseInt($('g_interval').value) || 60,
     dns_alias: $('g_alias').value === '1',
-    web_port: parseInt($('g_webport').value) || 8767,
-    lan_groups: parseLanGroups($('g_langroups').value)
+    web_port: parseInt($('g_webport').value) || 8767
   };
   try{
     await api('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(state)});
@@ -380,15 +361,15 @@ function openEditor(i){
 
 function closeEditor(){ $('overlay').classList.remove('on'); }
 
-// ---- NetProxy 规则查看/编辑 ----
+// ---- honk 配置查看 ----
 let npName = '';
 
-async function openNp(i){
+async function openHonk(i){
   const s = state.services[i];
   npName = s.name;
   try{
-    const r = await api('/api/np?name=' + encodeURIComponent(s.name));
-    $('npTitle').textContent = 'NetProxy 配置 · ' + s.name;
+    const r = await api('/api/honk?name=' + encodeURIComponent(s.name));
+    $('npTitle').textContent = 'honk 配置 · ' + s.name;
     $('npRule').value = r.rule || '';
     $('npScript').textContent = r.script || '';
     const ip = r.iptables || {};
@@ -396,29 +377,21 @@ async function openNp(i){
       ? [ip.dnat || '(DNAT 规则缺失)', ip.masq || '(MASQUERADE 缺失)'].join('\n')
       : '(规则尚未下发)';
     if(!r.domain){
-      $('npStatus').innerHTML = '该映射没有配置域名，<b>不涉及 NetProxy 配置</b>（只做 iptables DNAT）';
-    }else if(r.present){
-      $('npStatus').innerHTML = '✓ 规则已在 <code>singbox/dns</code> 分区中（域名 ' + esc(r.domain) + '）';
+      $('npStatus').innerHTML = '该映射没有配置域名，<b>不涉及 honk DNS 别名</b>（只做 iptables DNAT）';
+    }else if(!r.present){
+      $('npStatus').innerHTML = '<span style="color:var(--warn)">⚠ hosts 规则尚未写入</span>（域名 ' + esc(r.domain) + '）';
+    }else if(!r.useHost){
+      $('npStatus').innerHTML = '<span style="color:var(--warn)">⚠ 规则已写入 hosts，但 honk config.dae 尚未挂载 use_host</span>';
+    }else if(!r.honkRunning){
+      $('npStatus').innerHTML = '<span style="color:var(--warn)">⚠ honk-core 未运行</span>；配置已就绪，启动后会加载';
     }else{
-      $('npStatus').innerHTML = '<span style="color:var(--warn)">⚠ 规则尚未写入 dns 分区</span>（域名 ' + esc(r.domain) + '）';
+      $('npStatus').innerHTML = '✓ 已在 honk hosts 生效（域名 ' + esc(r.domain) + '）';
     }
     $('npOverlay').classList.add('on');
   }catch(e){ toast('读取失败: ' + e.message); }
 }
 
 function closeNp(){ $('npOverlay').classList.remove('on'); }
-
-async function applyNp(){
-  if(!npName) return;
-  if(!confirm('将把这条规则写入 NetProxy 的 dns 分区（同域名的旧规则会被替换），继续？')) return;
-  try{
-    const r = await api('/api/np', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name: npName, rule: $('npRule').value})});
-    if(r.ok){ toast('已写入 NetProxy'); closeNp(); loadState(); }
-    else toast('失败: ' + (r.error || '未知错误'));
-  }catch(e){ toast('失败: ' + e.message); }
-}
-
 
 function nextVip(){
   let n = 10;
@@ -564,19 +537,18 @@ async function saveExportFile(){
 async function loadGlobal(){
   try{
     const g = await api('/api/global');
-    const dns = g.dns || {};
-    const gs = dns.groups || [];
-    const ok = dns.ok;
-    const badge = ok ? '<span class="badge ok">已就位</span>' : '<span class="badge bad">缺失</span>';
-    const dnsBody = gs.length
-      ? '<pre class="log">' + gs.map(x =>
-          esc((x.suffixes || []).join(',')) + ' → ' + esc(x.server) +
-          (((x.exceptions || []).length) ? '   (例外: ' + esc(x.exceptions.join(',')) + ')' : '') +
-          '   ' + (x.present ? '✓' : '✗')).join('\n') + '</pre>'
-      : '<div class="hint">未配置内网 DNS 组</div>';
+    const h = g.honk || {};
+    const ok = h.useHost && h.running;
+    const badge = ok ? '<span class="badge ok">已接入</span>' : '<span class="badge bad">未就绪</span>';
+    const hostsLines = String(h.hostsContent || '').split('\n')
+      .map(x => x.trim()).filter(x => x && x[0] !== '#').join('\n');
+    const honkInfo = 'config: ' + (h.config || '') + (h.configExists ? '' : ' (缺失)') + '\n' +
+      'use_host: ' + (h.useHost ? '✓' : '✗') + ' · honk-core: ' +
+      (h.running ? ('运行中 (pid ' + h.pid + ')') : '未运行') + '\n' +
+      'hosts: ' + (h.hostsFile || '') + '\n' + (hostsLines || '(无规则)');
     $('globalBox').innerHTML =
-      '<div class="hint" style="margin-bottom:6px">NetProxy · <code>singbox/dns</code>' + badge + '</div>' +
-      dnsBody +
+      '<div class="hint" style="margin-bottom:6px">honk · <code>dns.use_host</code> ' + badge + '</div>' +
+      '<pre class="log">' + esc(honkInfo) + '</pre>' +
       '<div class="hint" style="margin:10px 0 6px">iptables · 链</div>' +
       '<pre class="log">' + esc(g.dnatChain || '(空)') + '\n' + esc(g.postChain || '(空)') + '</pre>' +
       '<div class="hint" style="margin-top:8px">hook: OUTPUT ' + (g.hookOutput ? '✓' : '✗') +

@@ -156,22 +156,14 @@ final class Web {
             case "/api/global":
                 sendJson(s, "200 OK", Main.globalInfoJson());
                 return;
-            case "/api/np":
-                if ("POST".equalsIgnoreCase(method)) {
-                    try {
-                        Object o = Json.parse(body);
-                        String name = Json.s(Json.get(o, "name"));
-                        String rule = Json.s(Json.get(o, "rule"));
-                        sendJson(s, "200 OK", Main.applyNpRule(name, rule));
-                    } catch (Throwable t) {
-                        sendJson(s, "200 OK", "{\"ok\":false,\"error\":" + Json.stringify(String.valueOf(t)) + "}");
-                    }
-                    return;
-                } else {
-                    String info = Main.npInfoJson(param(query, "name"));
+            case "/api/honk":
+                if ("GET".equalsIgnoreCase(method)) {
+                    String info = Main.honkInfoJson(param(query, "name"));
                     sendJson(s, "200 OK", info == null ? "{\"ok\":false,\"error\":\"未知服务\"}" : info);
-                    return;
+                } else {
+                    sendJson(s, "405 Method Not Allowed", "{\"ok\":false}");
                 }
+                return;
             case "/api/config":
                 if ("POST".equalsIgnoreCase(method)) {
                     try {
@@ -194,7 +186,7 @@ final class Web {
                         Main.Iptables.cleanup();
                         Main.log("Web: 已清理 iptables 规则");
                     } else if ("dnsresync".equals(action)) {
-                        Main.NetProxyDns.lastApplied = "";
+                        Main.HonkDns.reset();
                     }
                     sendJson(s, "200 OK", "{\"ok\":true}");
                 } catch (Throwable t) {

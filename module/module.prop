@@ -1,6 +1,6 @@
 id=stunroute
 name=STUN 端点自动路由
-version=v0.2.3
-versionCode=5
+version=v1.0.0
+versionCode=6
 author=eta
-description=读取 DNS TXT 发布的 STUN 映射端点，自动 DNAT 到最新公网 ip:port
+description=读取 DNS TXT 发布的 STUN 映射端点，自动 DNAT；域名别名经 honk DNS use_host 下发

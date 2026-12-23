@@ -10,16 +10,18 @@ import java.util.*;
 /**
  * stunroute: 把 DNS TXT 里发布的 STUN 映射端点 (ip:port) 自动落到本机。
  *
- * 原理：
- *   1) 给每个服务分配一个回环地址 VIP（127.0.0.x），通过 NetProxy(sing-box) 的 DNS
- *      分区注入 A 记录，应用访问域名时解析到 VIP。
+ * 原理（v1.0.0 honk 方案）：
+ *   1) 给每个服务分配一个回环地址 VIP（127.0.0.x），把“域名 → VIP”写成 honk 的
+ *      hosts 规则文件，并在 honk 的 config.dae 的 dns { } 里挂上 use_host，
+ *      由 honk DNS 模块直接应答 A 记录。
  *   2) iptables nat OUTPUT 里把 VIP:port DNAT 到 TXT 里发布的最新 ip:port，
  *      并在 POSTROUTING 做 MASQUERADE。
  *   3) 定时查询 TXT，端点变化时就地替换规则（不需要任何常驻中继进程）。
  */
 public final class Main {
 
-    static final String VERSION = "0.2.3";
+    static final String VERSION = "1.0.0";
+    static final String DEFAULT_HONK_CONFIG = "/data/adb/honk/config.dae";
     static Path base;
     static Path logFile;
     static Path stateFile;
@@ -29,55 +31,19 @@ public final class Main {
     static int dnsPort = 53;
     static int interval = 60;
     static boolean dnsAlias = true;
-    static String npctl = "/data/adb/modules/netproxy/bin/netproxyctl";
+    static String honkConfig = DEFAULT_HONK_CONFIG;
+    /** honk hosts 规则文件；留空 = <base>/honk-hosts.txt */
+    static String honkHosts = "";
     static int webPort = 8767;
     static String modDir = "/data/adb/modules/stunroute";
     static volatile boolean kick = false;
     static volatile long lastWebRetry = 0;
     static final LinkedHashMap<String, Service> services = new LinkedHashMap<>();
 
-    /** 内网 DNS 组：一组 = 若干后缀 → 一个服务器，另有若干公网解析例外。 */
-    static final class LanGroup {
-        final List<String> suffixes = new ArrayList<>();
-        String server = "";
-        final List<String> exceptions = new ArrayList<>();
-        int index = 0;
-
-        String tag() {
-            return index == 0 ? "dns-lan" : "dns-lan-" + index;
-        }
-
-        String toLine() {
-            return String.join(",", suffixes) + "|" + server + "|" + String.join(",", exceptions);
-        }
-
-        static LanGroup parse(String line, int idx) {
-            String[] f = line.split("\\|", -1);
-            if (f.length < 2) return null;
-            LanGroup g = new LanGroup();
-            g.index = idx;
-            for (String x : splitCsv(f[0])) g.suffixes.add(x);
-            g.server = f[1].trim();
-            if (f.length > 2) for (String x : splitCsv(f[2])) g.exceptions.add(x);
-            if (g.suffixes.isEmpty() || g.server.isEmpty()) return null;
-            return g;
-        }
+    static String honkHostsPath() {
+        if (honkHosts != null && !honkHosts.trim().isEmpty()) return honkHosts.trim();
+        return base.resolve("honk-hosts.txt").toString();
     }
-
-    static final List<LanGroup> lanGroups = new ArrayList<>();
-    /** 已被删除/改小的内网 DNS 组的例外域名，下一轮重建时从 NetProxy 里清掉。 */
-    static final java.util.Set<String> lanExceptionCleanup = new java.util.HashSet<>();
-
-    static List<String> splitCsv(String v) {
-        List<String> out = new ArrayList<>();
-        if (v == null) return out;
-        for (String p : v.split("[,，\\s]+")) {
-            String t = p.trim();
-            if (!t.isEmpty()) out.add(t);
-        }
-        return out;
-    }
-
 
     static long cfgStamp = -1;
 
@@ -120,18 +86,11 @@ public final class Main {
         synchronized (services) {
             for (Service s : services.values()) refreshEndpoint(s);
         }
-        // 守护 NetProxy 里的内网 DNS 规则（WebUI 重存配置会冲掉它）
+        // 同步 honk 的 DNS 别名（hosts 规则 + config.dae 的 use_host + SIGHUP 重载）
         try {
-            NetProxyDns.ensureLan(npctl);
+            HonkDns.ensure(dnsAlias);
         } catch (Throwable t) {
-            log("dns-lan 检查失败: " + t);
-        }
-        if (dnsAlias) {
-            try {
-                NetProxyDns.ensure(npctl, services);
-            } catch (Throwable t) {
-                log("dns 别名同步失败: " + t);
-            }
+            log("honk DNS 别名同步失败: " + t);
         }
         Iptables.sync(services);
         saveState();
@@ -156,12 +115,9 @@ public final class Main {
             int dnsP = dnsPort;
             int itv = interval;
             boolean alias = dnsAlias;
-            String ctl = npctl;
+            String hc = honkConfig;
+            String hh = honkHosts;
             int wp = webPort;
-            List<String> lanLines = new ArrayList<>();
-            String lanS = "";
-            String lanV = "";
-            String lanE = "";
 
             for (String raw : lines) {
                 String line = raw.trim();
@@ -181,12 +137,10 @@ public final class Main {
                     }
                     else if (c.startsWith("interval=")) itv = parseIntSafe(c.substring(9).trim(), itv);
                     else if (c.startsWith("dns_alias=")) alias = "1".equals(c.substring(10).trim()) || "true".equalsIgnoreCase(c.substring(10).trim());
-                    else if (c.startsWith("netproxyctl=")) ctl = c.substring(12).trim();
+                    else if (c.startsWith("honk_config=")) hc = c.substring("honk_config=".length()).trim();
+                    else if (c.startsWith("honk_hosts=")) hh = c.substring("honk_hosts=".length()).trim();
                     else if (c.startsWith("web_port=")) wp = parseIntSafe(c.substring(9).trim(), wp);
-                    else if (c.startsWith("lan_dns_suffix=")) lanS = c.substring(15).trim();
-                    else if (c.startsWith("lan_dns_server=")) lanV = c.substring(15).trim();
-                    else if (c.startsWith("lan_dns_exception=")) lanE = c.substring(18).trim();
-                    else if (c.startsWith("lan_dns=")) lanLines.add(c.substring(8).trim());
+                    // 旧版 netproxyctl= / lan_dns* 键已废弃（v1.0.0 起改用 honk），忽略
                     continue;
                 }
                 Service s = Service.parse(line);
@@ -196,27 +150,11 @@ public final class Main {
             dnsPort = dnsP;
             interval = itv;
             dnsAlias = alias;
-            npctl = ctl;
+            boolean honkChanged = !hc.equals(honkConfig) || !hh.equals(honkHosts);
+            honkConfig = hc;
+            honkHosts = hh;
             webPort = wp;
-
-            // 多组优先；没有 lan_dns 行时用旧的三个单值键构造一组
-            List<LanGroup> groups = new ArrayList<>();
-            for (String line : lanLines) {
-                LanGroup g = LanGroup.parse(line, groups.size());
-                if (g != null) groups.add(g);
-            }
-            if (groups.isEmpty() && !lanV.isEmpty() && !lanS.isEmpty()) {
-                LanGroup g = new LanGroup();
-                g.index = 0;
-                g.suffixes.addAll(splitCsv(lanS));
-                g.server = lanV;
-                g.exceptions.addAll(splitCsv(lanE));
-                if (!g.suffixes.isEmpty()) groups.add(g);
-            }
-            synchronized (lanGroups) {
-                lanGroups.clear();
-                lanGroups.addAll(groups);
-            }
+            if (honkChanged) HonkDns.reset();
             synchronized (services) {
                 LinkedHashMap<String, Service> merged = new LinkedHashMap<>();
                 for (Service s : next.values()) {
@@ -231,7 +169,7 @@ public final class Main {
                 services.clear();
                 services.putAll(merged);
             }
-            log("配置已载入: " + next.size() + " 个服务, dns=" + dnsServer + ":" + dnsPort + ", interval=" + interval + "s, alias=" + dnsAlias + ", web=" + webPort);
+            log("配置已载入: " + next.size() + " 个服务, dns=" + dnsServer + ":" + dnsPort + ", interval=" + interval + "s, alias=" + dnsAlias + ", honk=" + honkConfig + ", web=" + webPort);
         } catch (Throwable t) {
             log("读取配置失败: " + t);
         }
@@ -416,28 +354,26 @@ public final class Main {
         }
     }
 
-    // ---------------- 每条映射在 NetProxy 侧的配置 ----------------
+    // ---------------- 每条映射在 honk 侧的配置 ----------------
 
-    /** 该映射在 NetProxy dns 分区里对应的规则（没有域名则返回空串）。 */
-    static String describeNpRule(Service s) {
-        if (s == null || s.domain == null || s.domain.isEmpty()) return "";
-        String vip = (s.vip == null || s.vip.isEmpty()) ? "127.0.0.1" : s.vip;
-        return "{\"domain\": [\"" + s.domain + "\"], \"action\": \"predefined\", \"answer\": [\""
-                + s.domain + ". IN A " + vip + "\"]}";
+    /** 该映射对应的 honk hosts 规则（没有域名或拦截地址则返回空串）。 */
+    static String describeHonkRule(Service s) {
+        String r = HonkDns.ruleFor(s);
+        return r == null ? "" : r;
     }
 
-    static String buildNpScript(Service s, String rule) {
+    static String buildHonkScript(Service s, String rule) {
         if (rule == null || rule.isEmpty()) {
-            return "# 该映射未配置域名，不需要修改 NetProxy\n"
+            return "# 该映射未配置域名或拦截地址为空，不需要 honk DNS 别名\n"
                     + "# 只做 iptables DNAT（拦截 " + nz(s.vip) + ":" + s.port + " → TXT 端点）";
         }
-        return "# 把下面这条规则加入 singbox/dns 的 rules（放在最前面）\n"
+        return "# stunroute 守护进程自动维护，以下为等价说明\n"
+                + "# 1) hosts 规则文件 " + honkHostsPath() + ":\n"
                 + rule + "\n\n"
-                + "NP=" + npctl + "\n"
-                + "$NP config read singbox/dns > /tmp/dns.raw.json\n"
-                + "# 提取 data.content 并插入上面的规则后：\n"
-                + "$NP config apply singbox/dns /tmp/dns.json --revision <上一步的 revision>\n\n"
-                + "# 也可以用本页的「应用」按钮，由守护进程直接写入";
+                + "# 2) honk 配置 " + honkConfig + " 的 dns { } 块内需包含:\n"
+                + "use_host: '" + honkHostsPath() + "'\n\n"
+                + "# 3) 重载 honk 使其生效:\n"
+                + "/system/bin/sh /data/adb/honk/scripts/honk-ctl reload";
     }
 
     static String findDnatRule(Service s) {
@@ -462,7 +398,7 @@ public final class Main {
         return "";
     }
 
-    static String npInfoJson(String name) {
+    static String honkInfoJson(String name) {
         Service s;
         synchronized (services) {
             s = services.get(name);
@@ -475,6 +411,7 @@ public final class Main {
         m.put("vipAuto", s.vipAuto);
         m.put("vipResolved", nz(s.vip));
         m.put("port", s.port);
+        m.put("proto", nz(s.proto));
         m.put("target", s.curIp == null ? "" : s.curIp + ":" + s.curPort);
 
         // iptables 侧：这条映射实际落地的两条规则
@@ -483,54 +420,41 @@ public final class Main {
         ip.put("masq", findMasqRule(s));
         m.put("iptables", ip);
 
-        // NetProxy 侧：DNS 别名规则
-        String rule = describeNpRule(s);
+        // honk 侧：DNS 别名规则
+        String rule = describeHonkRule(s);
         m.put("rule", rule);
-        m.put("script", buildNpScript(s, rule));
+        m.put("script", buildHonkScript(s, rule));
         boolean present = false;
-        if (s.domain != null && !s.domain.isEmpty()) {
-            String raw = NetProxyDns.run(npctl + " config read singbox/dns");
-            present = raw != null && raw.contains(s.domain);
+        if (!rule.isEmpty()) {
+            for (String line : HonkDns.hostsContent().split("\n")) {
+                if (line.trim().equals(rule)) {
+                    present = true;
+                    break;
+                }
+            }
         }
         m.put("present", present);
+        m.put("useHost", HonkDns.useHostPresent());
+        m.put("honkRunning", HonkDns.honkPid() > 0);
+        m.put("hostsFile", honkHostsPath());
+        m.put("honkConfig", honkConfig);
         return Json.stringify(m);
     }
 
-    /** 模块对系统/NetProxy 的全局改动汇总。 */
-    @SuppressWarnings("unchecked")
+    /** 模块对系统 / honk 的全局改动汇总。 */
     static String globalInfoJson() {
         Map<String, Object> m = new LinkedHashMap<>();
 
-        // 内网 DNS 组：直接按当前生效的 lanGroups 展示
-        Map<String, Object> dns = new LinkedHashMap<>();
-        List<LanGroup> gs;
-        synchronized (lanGroups) { gs = new ArrayList<>(lanGroups); }
-        String raw = NetProxyDns.run(npctl + " config read singbox/dns");
-        String content = raw == null ? null : NetProxyDns.extractContent(raw);
-        Map<String, Object> dnsMap = null;
-        if (content != null) {
-            try {
-                Object parsed = Json.parse(content);
-                if (parsed instanceof Map) dnsMap = (Map<String, Object>) ((Map<String, Object>) parsed).get("dns");
-            } catch (Throwable ignore) {
-            }
-        }
-        List<Object> groups = new ArrayList<>();
-        boolean allOk = !gs.isEmpty();
-        for (LanGroup g : gs) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("tag", g.tag());
-            item.put("suffixes", new ArrayList<>(g.suffixes));
-            item.put("server", g.server);
-            item.put("exceptions", new ArrayList<>(g.exceptions));
-            boolean ok = dnsMap != null && NetProxyDns.groupPresent(dnsMap, g);
-            item.put("present", ok);
-            allOk &= ok;
-            groups.add(item);
-        }
-        dns.put("groups", groups);
-        dns.put("ok", allOk);
-        m.put("dns", dns);
+        int pid = HonkDns.honkPid();
+        Map<String, Object> honk = new LinkedHashMap<>();
+        honk.put("running", pid > 0);
+        honk.put("pid", pid);
+        honk.put("config", honkConfig);
+        honk.put("configExists", Files.exists(Paths.get(honkConfig)));
+        honk.put("useHost", HonkDns.useHostPresent());
+        honk.put("hostsFile", honkHostsPath());
+        honk.put("hostsContent", HonkDns.hostsContent());
+        m.put("honk", honk);
 
         // iptables 链
         m.put("dnatChain", Iptables.sh("iptables -t nat -S ETA_STUN 2>/dev/null").trim());
@@ -544,55 +468,6 @@ public final class Main {
         return Json.stringify(m);
     }
 
-    /** 把编辑后的规则写入 NetProxy 的 dns 分区（同一域名的旧规则会被替换）。 */
-    @SuppressWarnings("unchecked")
-    static synchronized String applyNpRule(String name, String ruleText) {
-        Service s;
-        synchronized (services) {
-            s = services.get(name);
-        }
-        if (s == null) return "{\"ok\":false,\"error\":\"未知服务\"}";
-        if (s.domain == null || s.domain.isEmpty()) return "{\"ok\":false,\"error\":\"该映射没有域名\"}";
-
-        String raw = NetProxyDns.run(npctl + " config read singbox/dns");
-        if (raw == null) return "{\"ok\":false,\"error\":\"读取 dns 分区失败\"}";
-        String content = NetProxyDns.extractContent(raw);
-        String revision = NetProxyDns.extractField(raw, "revision");
-        if (content == null || revision == null) return "{\"ok\":false,\"error\":\"解析 dns 分区失败\"}";
-
-        try {
-            Object parsed = Json.parse(content);
-            Map<String, Object> root = (Map<String, Object>) parsed;
-            Map<String, Object> dns = (Map<String, Object>) root.get("dns");
-            if (dns == null) return "{\"ok\":false,\"error\":\"分区没有 dns 节点\"}";
-            List<Object> rules = (List<Object>) dns.get("rules");
-            if (rules == null) {
-                rules = new ArrayList<>();
-                dns.put("rules", rules);
-            }
-            final String domain = s.domain;
-            rules.removeIf(r -> {
-                String t = Json.stringify(r);
-                return t.contains("\"" + domain + "\"");
-            });
-            if (ruleText != null && !ruleText.trim().isEmpty()) {
-                Object nr = Json.parse(ruleText);
-                if (!(nr instanceof Map)) return "{\"ok\":false,\"error\":\"规则不是合法 JSON 对象\"}";
-                rules.add(0, nr);
-            }
-            Path tmp = base.resolve("runtime").resolve("dns.np.json");
-            Files.createDirectories(tmp.getParent());
-            Files.write(tmp, Json.stringify(root).getBytes(StandardCharsets.UTF_8));
-            String out = NetProxyDns.run(npctl + " config apply singbox/dns " + tmp + " --revision " + revision);
-            boolean ok = out != null && out.contains("\"ok\":true");
-            log("NetProxy 规则已更新: " + name + " (" + domain + ") ok=" + ok);
-            return "{\"ok\":" + ok + "}";
-        } catch (Throwable t) {
-            log("应用 NetProxy 规则失败: " + t);
-            return "{\"ok\":false,\"error\":" + Json.stringify(String.valueOf(t)) + "}";
-        }
-    }
-
     // ---------------- Web 配置接口 ----------------
 
     static Map<String, Object> globalsMap() {
@@ -601,18 +476,8 @@ public final class Main {
         m.put("interval", interval);
         m.put("dns_alias", dnsAlias);
         m.put("web_port", webPort);
-        m.put("netproxyctl", npctl);
-        List<Object> groupsArr = new ArrayList<>();
-        List<LanGroup> gs;
-        synchronized (lanGroups) { gs = new ArrayList<>(lanGroups); }
-        for (LanGroup g : gs) {
-            Map<String, Object> o = new LinkedHashMap<>();
-            o.put("suffixes", new ArrayList<>(g.suffixes));
-            o.put("server", g.server);
-            o.put("exceptions", new ArrayList<>(g.exceptions));
-            groupsArr.add(o);
-        }
-        m.put("lan_groups", groupsArr);
+        m.put("honk_config", honkConfig);
+        m.put("honk_hosts", honkHostsPath());
         return m;
     }
 
@@ -635,54 +500,10 @@ public final class Main {
             }
             interval = Math.max(10, Json.i(gm.get("interval"), interval));
             dnsAlias = Json.b(gm.get("dns_alias"), dnsAlias);
-            Object lg = gm.get("lan_groups");
-            if (lg instanceof List) {
-                List<LanGroup> parsed = new ArrayList<>();
-                for (Object o : (List<?>) lg) {
-                    if (!(o instanceof Map)) continue;
-                    Map<?, ?> gmap = (Map<?, ?>) o;
-                    LanGroup ng = new LanGroup();
-                    ng.index = parsed.size();
-                    Object sfx = gmap.get("suffixes");
-                    if (sfx instanceof List) for (Object x : (List<?>) sfx) if (x != null) ng.suffixes.add(String.valueOf(x));
-                    ng.server = nz(Json.s(gmap.get("server")));
-                    Object exs = gmap.get("exceptions");
-                    if (exs instanceof List) for (Object x : (List<?>) exs) if (x != null) ng.exceptions.add(String.valueOf(x));
-                    if (!ng.suffixes.isEmpty() && !ng.server.isEmpty()) parsed.add(ng);
-                }
-                // 空列表 = 用户明确删光了所有组，应当清空；
-                // 非空但全部解析失败（格式错）时保留原配置，避免误清。
-                if (!parsed.isEmpty() || ((List<?>) lg).isEmpty()) {
-                    synchronized (lanGroups) {
-                        java.util.Set<String> removedEx = new java.util.HashSet<>();
-                        for (LanGroup og : lanGroups) removedEx.addAll(og.exceptions);
-                        for (LanGroup n : parsed) removedEx.removeAll(n.exceptions);
-                        synchronized (lanExceptionCleanup) { lanExceptionCleanup.addAll(removedEx); }
-                        lanGroups.clear();
-                        lanGroups.addAll(parsed);
-                    }
-                    // 触发下一轮立即核对
-                    NetProxyDns.lastLanCheck = 0;
-                }
-            }
-            // 兼容旧版导出（只有 lan_dns_suffix/server/exception 三个键）
-            if (!(lg instanceof List)) {   // 只在完全没有 lan_groups 键时走旧格式兼容
-                String ls = Json.s(gm.get("lan_dns_suffix"));
-                String lv = Json.s(gm.get("lan_dns_server"));
-                String le = Json.s(gm.get("lan_dns_exception"));
-                if (lv != null && !lv.trim().isEmpty() && ls != null && !ls.trim().isEmpty()) {
-                    LanGroup ng = new LanGroup();
-                    ng.index = 0;
-                    ng.suffixes.addAll(splitCsv(ls));
-                    ng.server = lv.trim();
-                    ng.exceptions.addAll(splitCsv(le));
-                    synchronized (lanGroups) {
-                        lanGroups.clear();
-                        lanGroups.add(ng);
-                    }
-                    NetProxyDns.lastLanCheck = 0;
-                }
-            }
+            String hc = Json.s(gm.get("honk_config"));
+            if (hc != null && !hc.trim().isEmpty()) honkConfig = hc.trim();
+            String hh = Json.s(gm.get("honk_hosts"));
+            if (hh != null) honkHosts = hh.trim();
             int wp = Json.i(gm.get("web_port"), webPort);
             if (wp >= 1024 && wp <= 65535) webPort = wp;
         }
@@ -726,11 +547,12 @@ public final class Main {
             cfgStamp = Files.getLastModifiedTime(base.resolve("services.conf")).toMillis();
         } catch (Throwable ignore) {
         }
+        HonkDns.reset();
         if (Web.port != webPort) {
             Web.restart(webPort, modDir + "/webroot");
         }
         kick = true;
-        log("Web: 保存配置，共 " + svcs.size() + " 个服务, dns=" + dnsServer + ":" + dnsPort + ", interval=" + interval + "s");
+        log("Web: 保存配置，共 " + svcs.size() + " 个服务, dns=" + dnsServer + ":" + dnsPort + ", interval=" + interval + "s, honk=" + honkConfig);
     }
 
     static void writeConfigFile(List<Service> svcs) throws IOException {
@@ -739,15 +561,9 @@ public final class Main {
         b.append("#dns_server=").append(dnsPort == 53 ? dnsServer : dnsServer + ":" + dnsPort).append('\n');
         b.append("#interval=").append(interval).append('\n');
         b.append("#dns_alias=").append(dnsAlias ? 1 : 0).append('\n');
-        b.append("#netproxyctl=").append(npctl).append('\n');
+        b.append("#honk_config=").append(honkConfig).append('\n');
+        b.append("#honk_hosts=").append(honkHostsPath()).append('\n');
         b.append("#web_port=").append(webPort).append('\n');
-        List<LanGroup> gs;
-        synchronized (lanGroups) { gs = new ArrayList<>(lanGroups); }
-        if (!gs.isEmpty()) {
-            for (LanGroup g : gs) {
-                b.append("#lan_dns=").append(g.toLine()).append('\n');
-            }
-        }
         b.append("#\n# 格式: 名称|域名|回环地址|端口|协议|TXT记录名|键\n");
         for (Service s : svcs) {
             b.append(nz(s.name)).append('|')
@@ -1069,398 +885,213 @@ public final class Main {
         }
     }
 
-    // ---------------- NetProxy DNS 别名同步 ----------------
+    // ---------------- honk DNS 别名同步 ----------------
 
-    static final class NetProxyDns {
-        static String lastApplied = "";
-        static long lastLanCheck = 0;
+    static final class HonkDns {
+        static String lastSig = null;
+        static boolean firstRun = true;
+        static boolean loggedStopped = false;
+        static boolean missingConfigLogged = false;
 
-        /**
-         * 守护 *.corp.example.com → 192.0.2.53 这条内网 DNS 规则。
-         * NetProxy 的 WebUI 重新保存 DNS 设置时会把分区重新生成、这条规则被冲掉，
-         * 这里每分钟检查一次，缺失就增量补回去（不影响分区里的其他内容）。
-         */
-        static synchronized void ensureLan(String ctl) {
-            long now = System.currentTimeMillis();
-            if (now - lastLanCheck < 60_000L) return;
-            lastLanCheck = now;
-            if (!new File(ctl).canExecute()) return;
+        static void reset() {
+            lastSig = null;
+            firstRun = true;
+        }
 
-            String raw = run(ctl + " config read singbox/dns");
-            if (raw == null || !raw.contains("\"content\"")) return;
+        /** 把所有服务的 域名→回环地址 同步到 honk；enabled=false 时清空 hosts 规则。 */
+        static synchronized void ensure(boolean enabled) {
+            List<String> rules = new ArrayList<>();
+            if (enabled) {
+                synchronized (services) {
+                    for (Service s : services.values()) {
+                        String r = ruleFor(s);
+                        if (r != null && !r.isEmpty()) rules.add(r);
+                    }
+                }
+            }
+            String path = honkHostsPath();
+            String content = renderHosts(rules);
+            String old = "";
+            try {
+                Path hp = Paths.get(path);
+                if (Files.exists(hp)) old = new String(Files.readAllBytes(hp), StandardCharsets.UTF_8);
+            } catch (Throwable ignore) {
+            }
+            boolean hostsChanged = !content.equals(old);
+            if (hostsChanged) {
+                try {
+                    Path hp = Paths.get(path);
+                    if (hp.getParent() != null) Files.createDirectories(hp.getParent());
+                    Files.write(hp, content.getBytes(StandardCharsets.UTF_8));
+                    log("honk hosts 规则已更新: " + rules.size() + " 条 → " + path);
+                } catch (Throwable t) {
+                    log("写入 honk hosts 失败: " + t);
+                }
+            }
+            boolean configChanged = ensureUseHost(path);
+            boolean needReload = firstRun || hostsChanged || configChanged;
+            lastSig = content;
+            if (!needReload) return;
 
-            String content = extractContent(raw);
-            String revision = extractField(raw, "revision");
-            if (content == null || revision == null) return;
-            if (lanPresent(content)) return;
-
-            String patched = insertLanRules(content);
-            if (patched == null) {
-                log("dns-lan 守护：分区结构未匹配，跳过");
+            int pid = honkPid();
+            firstRun = false;
+            if (pid <= 0) {
+                if (!loggedStopped) {
+                    log("honk-core 未运行，跳过重载（配置已就绪，honk 启动时会读取）");
+                    loggedStopped = true;
+                }
                 return;
             }
-            try {
-                Path tmp = base.resolve("runtime").resolve("dns.guard.json");
-                Files.createDirectories(tmp.getParent());
-                Files.write(tmp, patched.getBytes(StandardCharsets.UTF_8));
-                String out = run(ctl + " config apply singbox/dns " + tmp + " --revision " + revision);
-                if (out != null && out.contains("\"ok\":true")) {
-                    synchronized (lanExceptionCleanup) { lanExceptionCleanup.clear(); }
-                    StringBuilder sb = new StringBuilder();
-                    List<LanGroup> gs;
-                    synchronized (lanGroups) { gs = new ArrayList<>(lanGroups); }
-                    for (LanGroup g : gs) {
-                        if (sb.length() > 0) sb.append("; ");
-                        sb.append(String.join(",", g.suffixes)).append(" → ").append(g.server);
-                    }
-                    log("已恢复内网 DNS 规则: " + sb);
-                } else {
-                    log("恢复 dns-lan 失败: " + out);
+            loggedStopped = false;
+            boolean ok = Iptables.shOk("kill -HUP " + pid);
+            log("honk 重载配置: SIGHUP → pid " + pid + (ok ? " 已发送" : " 发送失败"));
+        }
+
+        /** 单条服务对应的 honk hosts 规则；*.example.com 转成 domain: 后缀规则。 */
+        static String ruleFor(Service s) {
+            if (s == null) return null;
+            String d = s.domain == null ? "" : s.domain.trim().toLowerCase(Locale.ROOT);
+            String v = s.vip == null ? "" : s.vip.trim();
+            if (d.isEmpty() || v.isEmpty()) return null;
+            if (d.startsWith("*.")) {
+                String suffix = d.substring(2);
+                if (suffix.isEmpty() || suffix.contains("*")) return null;
+                return "domain:" + suffix + " " + v;
+            }
+            if (d.contains("*")) return null;
+            return "full:" + d + " " + v;
+        }
+
+        static String renderHosts(List<String> rules) {
+            StringBuilder b = new StringBuilder();
+            b.append("# stunroute honk DNS hosts（自动生成，勿手动修改）\n");
+            b.append("# 规则格式: full:<域名> <IP> / domain:<后缀> <IP>\n");
+            b.append("# 由 ").append(honkConfig).append(" 的 dns.use_host 引用\n");
+            for (String r : rules) b.append(r).append('\n');
+            return b.toString();
+        }
+
+        /** 确保 honk config.dae 的 dns { } 块里有 use_host: '<path>'；改动了返回 true。 */
+        static synchronized boolean ensureUseHost(String path) {
+            Path cp = Paths.get(honkConfig);
+            if (!Files.exists(cp)) {
+                if (!missingConfigLogged) {
+                    log("honk 配置不存在: " + cp + "（已写入 hosts 规则，等待 honk 配置出现）");
+                    missingConfigLogged = true;
                 }
+                return false;
+            }
+            missingConfigLogged = false;
+            String text;
+            try {
+                text = new String(Files.readAllBytes(cp), StandardCharsets.UTF_8);
             } catch (Throwable t) {
-                log("恢复 dns-lan 异常: " + t);
+                log("读取 honk 配置失败: " + t);
+                return false;
             }
-        }
+            if (hasUseHost(text, path)) return false;
 
-        static List<String> splitList(String v) {
-            List<String> out = new ArrayList<>();
-            if (v == null) return out;
-            for (String p : v.split("[,，\\s]+")) {
-                String t = p.trim();
-                if (!t.isEmpty()) out.add(t);
+            try {
+                Path bak = base.resolve("runtime").resolve("honk-config.dae.bak");
+                if (!Files.exists(bak)) {
+                    Files.createDirectories(bak.getParent());
+                    Files.write(bak, text.getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (Throwable ignore) {
             }
-            return out;
-        }
 
-        /** 配置里的列表与规则里的列表必须完全一致（顺序无关）。 */
-        static boolean sameSet(Object actual, List<String> want) {
-            if (!(actual instanceof List)) return false;
-            List<?> list = (List<?>) actual;
-            if (list.size() != want.size()) return false;
-            for (String w : want) {
-                if (!list.contains(w)) return false;
-            }
-            return true;
-        }
-
-        /** 单组是否就位：server 地址匹配 + 后缀规则 + 例外规则（无例外时忽略）。 */
-        @SuppressWarnings("unchecked")
-        static boolean groupPresent(Map<String, Object> dns, LanGroup g) {
-            List<Object> servers = (List<Object>) dns.get("servers");
-            List<Object> rules = (List<Object>) dns.get("rules");
-            if (servers == null || rules == null) return false;
-            boolean srvOk = false;
-            for (Object o : servers) {
-                if (o instanceof Map && g.tag().equals(((Map<?, ?>) o).get("tag"))) {
-                    srvOk = g.server.equals(((Map<?, ?>) o).get("server"));
+            String[] lines = text.split("\n", -1);
+            int at = -1;
+            for (int i = 0; i < lines.length; i++) {
+                String t = lines[i].trim();
+                if (!t.startsWith("#") && t.matches("dns\\s*\\{.*")) {
+                    at = i;
                     break;
                 }
             }
-            if (!srvOk) return false;
-            boolean ruleOk = false, exOk = g.exceptions.isEmpty();
-            for (Object o : rules) {
-                if (!(o instanceof Map)) continue;
-                Map<?, ?> r = (Map<?, ?>) o;
-                if (g.tag().equals(r.get("server"))) {
-                    ruleOk = sameSet(r.get("domain_suffix"), g.suffixes);
-                } else if ("dns-direct".equals(r.get("server"))) {
-                    if (sameSet(r.get("domain"), g.exceptions)) exOk = true;
-                }
+            if (at < 0) {
+                log("honk 配置里未找到 dns { } 块，无法挂载 use_host");
+                return false;
             }
-            return ruleOk && exOk;
+            String line = lines[at];
+            int brace = line.indexOf('{');
+            int close = line.lastIndexOf('}');
+            if (close > brace) {
+                lines[at] = line.substring(0, close) + "    use_host: '" + path + "' " + line.substring(close);
+            } else {
+                lines[at] = line + "\n    use_host: '" + path + "'";
+            }
+            String updated = String.join("\n", lines);
+            try {
+                Files.write(cp, updated.getBytes(StandardCharsets.UTF_8));
+                log("已在 " + cp + " 的 dns 块写入 use_host: '" + path + "'");
+                return true;
+            } catch (Throwable t) {
+                log("写入 honk 配置失败: " + t);
+                return false;
+            }
         }
 
-        /** 每一组都要有 server 定义、后缀规则、例外规则（无例外则跳过）才算就位。 */
-        @SuppressWarnings("unchecked")
-        static boolean lanPresent(String content) {
+        static boolean hasUseHost(String text, String path) {
+            if (text == null) return false;
+            for (String raw : text.split("\n")) {
+                String t = raw.trim();
+                if (t.startsWith("#")) continue;
+                if (!t.startsWith("use_host:")) continue;
+                String v = unquote(t.substring("use_host:".length()));
+                if (v.equals(path)) return true;
+            }
+            return false;
+        }
+
+        static String unquote(String v) {
+            v = v == null ? "" : v.trim();
+            if (v.startsWith("'")) {
+                int e = v.indexOf('\'', 1);
+                if (e > 0) return v.substring(1, e);
+            }
+            if (v.startsWith("\"")) {
+                int e = v.indexOf('"', 1);
+                if (e > 0) return v.substring(1, e);
+            }
+            int h = v.indexOf('#');
+            if (h >= 0) v = v.substring(0, h).trim();
+            return v;
+        }
+
+        static String hostsContent() {
             try {
-                List<LanGroup> groups;
-                synchronized (lanGroups) { groups = new ArrayList<>(lanGroups); }
-                Object parsed = Json.parse(content);
-                if (!(parsed instanceof Map)) return false;
-                Map<String, Object> root = (Map<String, Object>) parsed;
-                Map<String, Object> dns = (Map<String, Object>) root.get("dns");
-                if (dns == null) return false;
-                List<Object> servers = (List<Object>) dns.get("servers");
-                List<Object> rules = (List<Object>) dns.get("rules");
-                if (servers == null || rules == null) return false;
+                Path hp = Paths.get(honkHostsPath());
+                if (!Files.exists(hp)) return "";
+                return new String(Files.readAllBytes(hp), StandardCharsets.UTF_8);
+            } catch (Throwable t) {
+                return "";
+            }
+        }
 
-                // 组已全部删除：只有 NetProxy 里一条 dns-lan 残留都没有才算就位，
-                // 否则需要重建一次把残留的 server / 规则清掉。
-                if (groups.isEmpty()) {
-                    for (Object o : servers) {
-                        if (o instanceof Map
-                                && String.valueOf(((Map<?, ?>) o).get("tag")).startsWith("dns-lan")) return false;
-                    }
-                    for (Object o : rules) {
-                        if (o instanceof Map
-                                && String.valueOf(((Map<?, ?>) o).get("server")).startsWith("dns-lan")) return false;
-                    }
-                    return true;
-                }
-
-                // 多余的 dns-lan* server（组被删掉后残留）也要触发重建
-                int lanSrvCount = 0;
-                for (Object o : servers) {
-                    if (o instanceof Map
-                            && String.valueOf(((Map<?, ?>) o).get("tag")).startsWith("dns-lan")) {
-                        lanSrvCount++;
-                    }
-                }
-                if (lanSrvCount != groups.size()) return false;
-
-                for (LanGroup g : groups) {
-                    boolean srvOk = false;
-                    for (Object o : servers) {
-                        if (o instanceof Map && g.tag().equals(((Map<?, ?>) o).get("tag"))) {
-                            srvOk = g.server.equals(((Map<?, ?>) o).get("server"));
-                            break;
-                        }
-                    }
-                    if (!srvOk) return false;
-                    boolean ruleOk = false, exOk = g.exceptions.isEmpty();
-                    for (Object o : rules) {
-                        if (!(o instanceof Map)) continue;
-                        Map<?, ?> r = (Map<?, ?>) o;
-                        if (g.tag().equals(r.get("server"))) {
-                            ruleOk = sameSet(r.get("domain_suffix"), g.suffixes);
-                        } else if ("dns-direct".equals(r.get("server"))) {
-                            if (sameSet(r.get("domain"), g.exceptions)) exOk = true;
-                        }
-                    }
-                    if (!ruleOk || !exOk) return false;
-                }
-                return true;
+        static boolean useHostPresent() {
+            try {
+                String text = new String(Files.readAllBytes(Paths.get(honkConfig)), StandardCharsets.UTF_8);
+                return hasUseHost(text, honkHostsPath());
             } catch (Throwable t) {
                 return false;
             }
         }
 
-        @SuppressWarnings("unchecked")
-        static String insertLanRules(String content) {
+        /** 读取 honk pid 并确认 /proc/<pid>/cmdline 确实是 honk-core；否则返回 -1。 */
+        static int honkPid() {
             try {
-                List<LanGroup> groups;
-                synchronized (lanGroups) { groups = new ArrayList<>(lanGroups); }
-                Object parsed = Json.parse(content);
-                if (!(parsed instanceof Map)) return null;
-                Map<String, Object> root = (Map<String, Object>) parsed;
-                Map<String, Object> dns = (Map<String, Object>) root.get("dns");
-                if (dns == null) return null;
-
-                List<Object> servers = (List<Object>) dns.get("servers");
-                if (servers == null) { servers = new ArrayList<>(); dns.put("servers", servers); }
-                List<Object> rules = (List<Object>) dns.get("rules");
-                if (rules == null) { rules = new ArrayList<>(); dns.put("rules", rules); }
-
-                servers.removeIf(o -> o instanceof Map
-                        && String.valueOf(((Map<?, ?>) o).get("tag")).startsWith("dns-lan"));
-                Set<String> tags = new HashSet<>();
-                for (LanGroup g : groups) tags.add(g.tag());
-                Set<String> staleEx;
-                synchronized (lanExceptionCleanup) { staleEx = new HashSet<>(lanExceptionCleanup); }
-                rules.removeIf(o -> {
-                    if (!(o instanceof Map)) return false;
-                    Map<?, ?> r = (Map<?, ?>) o;
-                    String srv = String.valueOf(r.get("server"));
-                    // 组的后缀规则或任何 dns-lan* 残留
-                    if (srv.startsWith("dns-lan") || tags.contains(srv)) return true;
-                    // 已删除组的例外规则（走 dns-direct，domain 全部来自被删的例外）
-                    if ("dns-direct".equals(srv) && !staleEx.isEmpty()) {
-                        Object d = r.get("domain");
-                        if (d instanceof List && !((List<?>) d).isEmpty()) {
-                            boolean all = true;
-                            for (Object x : (List<?>) d) {
-                                if (!staleEx.contains(String.valueOf(x))) { all = false; break; }
-                            }
-                            if (all) return true;
-                        }
-                    }
-                    return false;
-                });
-
-                for (int i = groups.size() - 1; i >= 0; i--) {
-                    LanGroup g = groups.get(i);
-                    Map<String, Object> srv = new LinkedHashMap<>();
-                    srv.put("tag", g.tag());
-                    srv.put("type", "udp");
-                    srv.put("server", g.server);
-                    servers.add(srv);
-
-                    Map<String, Object> lan = new LinkedHashMap<>();
-                    lan.put("domain_suffix", new ArrayList<>(g.suffixes));
-                    lan.put("action", "route");
-                    lan.put("server", g.tag());
-                    rules.add(0, lan);
-
-                    if (!g.exceptions.isEmpty()) {
-                        Map<String, Object> ex = new LinkedHashMap<>();
-                        ex.put("domain", new ArrayList<>(g.exceptions));
-                        ex.put("action", "route");
-                        ex.put("server", "dns-direct");
-                        rules.add(0, ex);
-                    }
-                }
-                return Json.stringify(root);
+                Path cfg = Paths.get(honkConfig);
+                Path parent = cfg.getParent();
+                if (parent == null) return -1;
+                Path pidf = parent.resolve("run").resolve("honk.pid");
+                if (!Files.exists(pidf)) return -1;
+                int pid = parseIntSafe(new String(Files.readAllBytes(pidf), StandardCharsets.UTF_8).trim(), -1);
+                if (pid <= 0) return -1;
+                byte[] cmd = Files.readAllBytes(Paths.get("/proc/" + pid + "/cmdline"));
+                return new String(cmd, StandardCharsets.UTF_8).contains("honk-core") ? pid : -1;
             } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        /**
-         * 重建域名别名规则：同一域名的 predefined 规则先全部删掉再插新的。
-         * 之前是字符串插入，旧 IP 的规则会一直留着，客户端可能仍解析到旧地址。
-         */
-        @SuppressWarnings("unchecked")
-        static String patchAliases(String content, List<Service> aliased) {
-            try {
-                Object parsed = Json.parse(content);
-                if (!(parsed instanceof Map)) return null;
-                Map<String, Object> root = (Map<String, Object>) parsed;
-                Map<String, Object> dns = (Map<String, Object>) root.get("dns");
-                if (dns == null) return null;
-                List<Object> rules = (List<Object>) dns.get("rules");
-                if (rules == null) {
-                    rules = new ArrayList<>();
-                    dns.put("rules", rules);
-                }
-                final Set<String> want = new HashSet<>();
-                for (Service s : aliased) want.add(s.domain);
-
-                rules.removeIf(o -> {
-                    if (!(o instanceof Map)) return false;
-                    Map<?, ?> r = (Map<?, ?>) o;
-                    if (!"predefined".equals(r.get("action"))) return false;
-                    Object d = r.get("domain");
-                    if (!(d instanceof List)) return false;
-                    for (Object x : (List<?>) d) {
-                        if (want.contains(String.valueOf(x))) return true;
-                    }
-                    return false;
-                });
-
-                for (int i = aliased.size() - 1; i >= 0; i--) {
-                    Service s = aliased.get(i);
-                    Map<String, Object> rule = new LinkedHashMap<>();
-                    List<Object> dom = new ArrayList<>();
-                    dom.add(s.domain);
-                    rule.put("domain", dom);
-                    rule.put("action", "predefined");
-                    List<Object> ans = new ArrayList<>();
-                    ans.add(s.domain + ". IN A " + s.vip);
-                    rule.put("answer", ans);
-                    rules.add(0, rule);
-                }
-                return Json.stringify(root);
-            } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        static void ensure(String ctl, Map<String, Service> svcs) {
-            List<Service> aliased = new ArrayList<>();
-            synchronized (svcs) {
-                for (Service s : svcs.values()) {
-                    // vip 还没有值（TXT 没解析出来）时不能生成别名，否则会写出空地址
-                    if (s.domain != null && !s.domain.isEmpty()
-                            && s.vip != null && !s.vip.isEmpty()) aliased.add(s);
-                }
-            }
-            if (aliased.isEmpty()) return;
-            if (!new File(ctl).canExecute()) {
-                log("netproxyctl 不可执行: " + ctl);
-                return;
-            }
-            StringBuilder sig = new StringBuilder();
-            for (Service s : aliased) sig.append(s.domain).append('>').append(s.vip).append(';');
-            if (sig.toString().equals(lastApplied)) return;
-
-            String raw = run(ctl + " config read singbox/dns");
-            if (raw == null || !raw.contains("\"content\"")) {
-                log("读取 dns 分区失败");
-                return;
-            }
-            String content = extractContent(raw);
-            String revision = extractField(raw, "revision");
-            if (content == null || revision == null) {
-                log("解析 dns 分区失败");
-                return;
-            }
-            String patched = patchAliases(content, aliased);
-            if (patched == null) {
-                log("dns 分区结构未匹配，跳过别名同步");
-                return;
-            }
-            try {
-                Path tmp = base.resolve("runtime").resolve("dns.patched.json");
-                Files.createDirectories(tmp.getParent());
-                Files.write(tmp, patched.getBytes(StandardCharsets.UTF_8));
-                String out = run(ctl + " config apply singbox/dns " + tmp + " --revision " + revision);
-                if (out == null || !out.contains("\"ok\":true")) {
-                    log("应用 dns 分区失败: " + out);
-                    return;
-                }
-                lastApplied = sig.toString();
-                log("已同步 DNS 别名: " + aliased.size() + " 条 (revision=" + revision.substring(0, 8) + ")");
-            } catch (Throwable t) {
-                log("写入 dns 分区异常: " + t);
-            }
-        }
-
-        static String extractContent(String raw) {
-            int k = raw.indexOf("\"content\":\"");
-            if (k < 0) return null;
-            int start = k + 11;
-            int end = raw.indexOf("\",\"revision\"", start);
-            if (end < 0) return null;
-            String esc = raw.substring(start, end);
-            StringBuilder sb = new StringBuilder(esc.length());
-            for (int i = 0; i < esc.length(); i++) {
-                char c = esc.charAt(i);
-                if (c == '\\' && i + 1 < esc.length()) {
-                    char n = esc.charAt(++i);
-                    switch (n) {
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case '"': sb.append('"'); break;
-                        case '\\': sb.append('\\'); break;
-                        case '/': sb.append('/'); break;
-                        case 'u':
-                            if (i + 4 < esc.length()) {
-                                sb.append((char) Integer.parseInt(esc.substring(i + 1, i + 5), 16));
-                                i += 4;
-                            }
-                            break;
-                        default: sb.append(n);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            return sb.toString();
-        }
-
-        static String extractField(String raw, String name) {
-            String needle = "\"" + name + "\":\"";
-            int k = raw.indexOf(needle);
-            if (k < 0) return null;
-            int start = k + needle.length();
-            int end = raw.indexOf('"', start);
-            if (end < 0) return null;
-            return raw.substring(start, end);
-        }
-
-        static String run(String cmd) {
-            try {
-                ProcessBuilder pb = new ProcessBuilder("/system/bin/sh", "-c", cmd);
-                pb.redirectErrorStream(false);
-                Process p = pb.start();
-                String out = Iptables.readAll(p.getInputStream());
-                p.getErrorStream().close();
-                p.waitFor();
-                return out.trim();
-            } catch (Throwable t) {
-                return null;
+                return -1;
             }
         }
     }
